@@ -9,7 +9,7 @@ from app.config import get_settings
 from app.services.rag_service import ConfigurationError, RagService
 
 settings = get_settings()
-app = FastAPI(title="Chat with PDF RAG API", version="1.2.0")
+app = FastAPI(title="Chat with PDF RAG API", version="1.3.0")
 
 configured_origins = [
     origin.strip()
@@ -37,7 +37,13 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=4000)
     document_id: str | None = None
+    thread_id: str | None = None
     history: list[ChatMessage] = Field(default_factory=list)
+
+
+class ThreadCreateRequest(BaseModel):
+    document_id: str | None = None
+    title: str = Field(default="New Chat", min_length=1, max_length=80)
 
 
 @app.get("/")
@@ -103,6 +109,22 @@ async def upload_document(
         raise HTTPException(status_code=500, detail=f"Failed to process PDF: {exc}") from exc
 
 
+@app.get("/api/documents/{document_id}/url")
+def get_document_url(
+    document_id: str,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        service = RagService(user_id=user.id, access_token=user.access_token)
+        return {"url": service.get_document_signed_url(document_id)}
+    except ConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to get PDF URL: {exc}") from exc
+
+
 @app.delete("/api/documents/{document_id}")
 def delete_document(
     document_id: str,
@@ -118,14 +140,58 @@ def delete_document(
         raise HTTPException(status_code=500, detail=f"Failed to delete document: {exc}") from exc
 
 
-@app.get("/api/chat/history")
-def get_chat_history(
+@app.get("/api/chat/threads")
+def list_threads(
     document_id: str | None = Query(default=None),
     user: AuthenticatedUser = Depends(get_current_user),
 ):
     try:
         service = RagService(user_id=user.id, access_token=user.access_token)
-        return {"messages": service.get_chat_history(document_id=document_id)}
+        return {"threads": service.list_threads(document_id=document_id)}
+    except ConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load threads: {exc}") from exc
+
+
+@app.post("/api/chat/threads")
+def create_thread(
+    payload: ThreadCreateRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        service = RagService(user_id=user.id, access_token=user.access_token)
+        return {"thread": service.create_thread(document_id=payload.document_id, title=payload.title)}
+    except ConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to create thread: {exc}") from exc
+
+
+@app.delete("/api/chat/threads/{thread_id}")
+def delete_thread(
+    thread_id: str,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        service = RagService(user_id=user.id, access_token=user.access_token)
+        service.delete_thread(thread_id)
+        return {"deleted": True}
+    except ConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to delete thread: {exc}") from exc
+
+
+@app.get("/api/chat/history")
+def get_chat_history(
+    document_id: str | None = Query(default=None),
+    thread_id: str | None = Query(default=None),
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        service = RagService(user_id=user.id, access_token=user.access_token)
+        return {"messages": service.get_chat_history(document_id=document_id, thread_id=thread_id)}
     except ConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
@@ -135,11 +201,12 @@ def get_chat_history(
 @app.delete("/api/chat/history")
 def clear_chat_history(
     document_id: str | None = Query(default=None),
+    thread_id: str | None = Query(default=None),
     user: AuthenticatedUser = Depends(get_current_user),
 ):
     try:
         service = RagService(user_id=user.id, access_token=user.access_token)
-        service.clear_chat_history(document_id=document_id)
+        service.clear_chat_history(document_id=document_id, thread_id=thread_id)
         return {"cleared": True}
     except ConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -178,6 +245,7 @@ def stream_chat_with_pdf(
             yield from service.stream_answer(
                 question=payload.question,
                 document_id=payload.document_id,
+                thread_id=payload.thread_id,
                 history=[m.model_dump() for m in payload.history],
             )
         except Exception as exc:

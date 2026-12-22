@@ -4,7 +4,16 @@ export interface DocumentItem {
   file_size: number;
   page_count: number;
   chunk_count: number;
+  storage_path?: string | null;
   created_at: string;
+}
+
+export interface ChatThread {
+  id: string;
+  document_id: string | null;
+  title: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface SourceCitation {
@@ -30,4 +39,3 @@ export interface HealthStatus {
   gemini_configured: boolean;
   ready: boolean;
 }
-

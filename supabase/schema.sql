@@ -158,3 +158,95 @@ create policy "Users can delete their own chat messages"
   on public.pdf_chat_messages for delete
   to authenticated
   using ( (select auth.uid()) = user_id );
+
+-- Add storage_path to pdf_documents for side-by-side PDF viewing
+alter table public.pdf_documents
+  add column if not exists storage_path text;
+
+-- Table to store multiple chat threads per user / document
+create table if not exists public.pdf_chat_threads (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  document_id uuid references public.pdf_documents(id) on delete cascade,
+  title text not null default 'New Chat',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists pdf_chat_threads_user_doc_idx
+  on public.pdf_chat_threads (user_id, document_id, updated_at desc);
+
+alter table public.pdf_chat_threads enable row level security;
+
+drop policy if exists "Users can view their own threads" on public.pdf_chat_threads;
+create policy "Users can view their own threads"
+  on public.pdf_chat_threads for select
+  to authenticated
+  using ( (select auth.uid()) = user_id );
+
+drop policy if exists "Users can insert their own threads" on public.pdf_chat_threads;
+create policy "Users can insert their own threads"
+  on public.pdf_chat_threads for insert
+  to authenticated
+  with check ( (select auth.uid()) = user_id );
+
+drop policy if exists "Users can update their own threads" on public.pdf_chat_threads;
+create policy "Users can update their own threads"
+  on public.pdf_chat_threads for update
+  to authenticated
+  using ( (select auth.uid()) = user_id )
+  with check ( (select auth.uid()) = user_id );
+
+drop policy if exists "Users can delete their own threads" on public.pdf_chat_threads;
+create policy "Users can delete their own threads"
+  on public.pdf_chat_threads for delete
+  to authenticated
+  using ( (select auth.uid()) = user_id );
+
+-- Link chat messages to threads
+alter table public.pdf_chat_messages
+  add column if not exists thread_id uuid references public.pdf_chat_threads(id) on delete cascade;
+
+create index if not exists pdf_chat_messages_thread_idx
+  on public.pdf_chat_messages (thread_id, created_at);
+
+-- Private Supabase Storage bucket for uploaded PDFs
+insert into storage.buckets (id, name, public)
+values ('pdfs', 'pdfs', false)
+on conflict (id) do nothing;
+
+drop policy if exists "Users can upload their own PDFs" on storage.objects;
+create policy "Users can upload their own PDFs"
+  on storage.objects for insert
+  to authenticated
+  with check (
+    bucket_id = 'pdfs'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+  );
+
+drop policy if exists "Users can view their own PDFs" on storage.objects;
+create policy "Users can view their own PDFs"
+  on storage.objects for select
+  to authenticated
+  using (
+    bucket_id = 'pdfs'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+  );
+
+drop policy if exists "Users can update their own PDFs" on storage.objects;
+create policy "Users can update their own PDFs"
+  on storage.objects for update
+  to authenticated
+  using (
+    bucket_id = 'pdfs'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+  );
+
+drop policy if exists "Users can delete their own PDFs" on storage.objects;
+create policy "Users can delete their own PDFs"
+  on storage.objects for delete
+  to authenticated
+  using (
+    bucket_id = 'pdfs'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+  );

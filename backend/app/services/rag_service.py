@@ -1,6 +1,7 @@
 import json
 import re
 import time
+import uuid
 from collections.abc import Iterator
 from typing import Any
 from google import genai
@@ -8,12 +9,13 @@ from google.genai import types
 from supabase import Client, create_client
 
 from app.config import Settings, get_settings
-from app.services.pdf_processor import extract_pdf_chunks
+from app.services.pdf_processor import TextChunk, _split_text, extract_pdf_chunks
 
 EMBEDDING_DIM = 768
 EMBED_BATCH_SIZE = 20
 INSERT_BATCH_SIZE = 50
 MAX_EMBED_RETRIES = 3
+PDF_BUCKET = "pdfs"
 
 SYSTEM_INSTRUCTION = (
     "You are a thorough, helpful PDF research assistant. Answer the user's question using ONLY "
@@ -29,7 +31,7 @@ class ConfigurationError(RuntimeError):
 
 
 class RagService:
-    """Coordinates PDF ingestion, user-scoped vector storage in Supabase, and RAG chat via Gemini."""
+    """Coordinates PDF ingestion (with OCR fallback), storage, threads, and RAG chat."""
 
     def __init__(
         self,
@@ -51,6 +53,11 @@ class RagService:
         if self._supabase is None:
             client = create_client(self.settings.supabase_url, self.settings.supabase_key)
             client.postgrest.auth(self.access_token)
+            # Also attach user JWT to Storage client so storage RLS policies pass
+            try:
+                client.storage.session.headers.update({"Authorization": f"Bearer {self.access_token}"})
+            except Exception:
+                pass
             self._supabase = client
         return self._supabase
 
@@ -94,26 +101,79 @@ class RagService:
 
         return embeddings
 
+    def _ocr_pdf_with_gemini(self, file_bytes: bytes, page_count: int) -> list[TextChunk]:
+        """Use Gemini multimodal PDF understanding as OCR fallback for scanned PDFs."""
+        client = self._get_genai()
+        ocr_prompt = (
+            "Extract all readable text from this scanned PDF page by page. "
+            "Prefix each page's content with an exact marker like '=== PAGE 1 ===', '=== PAGE 2 ===', etc. "
+            "Preserve headings, tables, and key numbers accurately. Do not summarize."
+        )
+        response = client.models.generate_content(
+            model=self.settings.gemini_chat_model,
+            contents=[
+                types.Part.from_bytes(data=file_bytes, mime_type="application/pdf"),
+                ocr_prompt,
+            ],
+            config=types.GenerateContentConfig(temperature=0.1),
+        )
+        raw_text = (response.text or "").strip()
+        if not raw_text:
+            return []
+
+        chunks: list[TextChunk] = []
+        chunk_index = 0
+        sections = re.split(r"===\s*PAGE\s+(\d+)\s*===", raw_text, flags=re.IGNORECASE)
+
+        if len(sections) > 1:
+            # sections alternates: [prefix, page_num, page_text, page_num, page_text, ...]
+            for idx in range(1, len(sections), 2):
+                page_num = min(max(int(sections[idx]), 1), max(page_count, 1))
+                page_text = sections[idx + 1] if idx + 1 < len(sections) else ""
+                for piece in _split_text(page_text, chunk_size=1400, overlap=200):
+                    chunks.append(TextChunk(chunk_index=chunk_index, page_number=page_num, content=piece))
+                    chunk_index += 1
+        else:
+            for piece in _split_text(raw_text, chunk_size=1400, overlap=200):
+                chunks.append(TextChunk(chunk_index=chunk_index, page_number=1, content=piece))
+                chunk_index += 1
+
+        return chunks
+
     def ingest_pdf(self, filename: str, file_bytes: bytes) -> dict[str, Any]:
-        """Extract text from a PDF, embed chunks, and store everything under the current user."""
+        """Extract text (with Gemini OCR fallback), store PDF in Supabase Storage, and index chunks."""
         page_count, chunks = extract_pdf_chunks(file_bytes, chunk_size=1400, overlap=200)
         if not chunks:
-            raise ValueError(
-                "No extractable text found in this PDF. Scanned/image-only PDFs require OCR."
-            )
+            chunks = self._ocr_pdf_with_gemini(file_bytes, page_count)
+        if not chunks:
+            raise ValueError("Could not extract any readable text from this PDF, even with OCR.")
 
         supabase = self._get_supabase()
         embeddings = self.embed_texts([c.content for c in chunks], task_type="RETRIEVAL_DOCUMENT")
+
+        doc_uuid = str(uuid.uuid4())
+        storage_path: str | None = f"{self.user_id}/{doc_uuid}.pdf"
+        try:
+            supabase.storage.from_(PDF_BUCKET).upload(
+                storage_path,
+                file_bytes,
+                {"content-type": "application/pdf", "upsert": "true"},
+            )
+        except Exception:
+            # Non-fatal if bucket hasn't been created yet; RAG still works without side-by-side preview
+            storage_path = None
 
         doc_res = (
             supabase.table("pdf_documents")
             .insert(
                 {
+                    "id": doc_uuid,
                     "user_id": self.user_id,
                     "filename": filename,
                     "file_size": len(file_bytes),
                     "page_count": page_count,
                     "chunk_count": len(chunks),
+                    "storage_path": storage_path,
                 }
             )
             .execute()
@@ -122,12 +182,10 @@ class RagService:
             raise RuntimeError("Failed to create document record in Supabase.")
 
         document = doc_res.data[0]
-        document_id = document["id"]
-
         rows = [
             {
                 "user_id": self.user_id,
-                "document_id": document_id,
+                "document_id": doc_uuid,
                 "chunk_index": chunk.chunk_index,
                 "page_number": chunk.page_number,
                 "content": chunk.content,
@@ -140,7 +198,7 @@ class RagService:
             for i in range(0, len(rows), INSERT_BATCH_SIZE):
                 supabase.table("pdf_document_chunks").insert(rows[i : i + INSERT_BATCH_SIZE]).execute()
         except Exception:
-            supabase.table("pdf_documents").delete().eq("id", document_id).eq("user_id", self.user_id).execute()
+            supabase.table("pdf_documents").delete().eq("id", doc_uuid).eq("user_id", self.user_id).execute()
             raise
 
         return document
@@ -150,27 +208,108 @@ class RagService:
         supabase = self._get_supabase()
         res = (
             supabase.table("pdf_documents")
-            .select("id, filename, file_size, page_count, chunk_count, created_at")
+            .select("id, filename, file_size, page_count, chunk_count, storage_path, created_at")
             .eq("user_id", self.user_id)
             .order("created_at", desc=True)
             .execute()
         )
         return res.data or []
 
-    def delete_document(self, document_id: str) -> None:
-        """Delete a user's document and cascade-delete its chunks."""
+    def get_document_signed_url(self, document_id: str) -> str:
+        """Create a short-lived signed URL for viewing a user's PDF in the browser."""
         supabase = self._get_supabase()
+        res = (
+            supabase.table("pdf_documents")
+            .select("storage_path")
+            .eq("id", document_id)
+            .eq("user_id", self.user_id)
+            .limit(1)
+            .execute()
+        )
+        rows = res.data or []
+        if not rows or not rows[0].get("storage_path"):
+            raise ValueError("PDF preview is not available for this document (re-upload to enable preview).")
+
+        signed = supabase.storage.from_(PDF_BUCKET).create_signed_url(rows[0]["storage_path"], 3600)
+        url = signed.get("signedURL") or signed.get("signedUrl")
+        if not url:
+            raise RuntimeError("Failed to generate signed PDF URL.")
+        return url
+
+    def delete_document(self, document_id: str) -> None:
+        """Delete a user's document, its Storage object, and cascade-delete its chunks."""
+        supabase = self._get_supabase()
+        res = (
+            supabase.table("pdf_documents")
+            .select("storage_path")
+            .eq("id", document_id)
+            .eq("user_id", self.user_id)
+            .limit(1)
+            .execute()
+        )
+        rows = res.data or []
+        if rows and rows[0].get("storage_path"):
+            try:
+                supabase.storage.from_(PDF_BUCKET).remove([rows[0]["storage_path"]])
+            except Exception:
+                pass
         supabase.table("pdf_documents").delete().eq("id", document_id).eq("user_id", self.user_id).execute()
 
-    def get_chat_history(self, document_id: str | None = None) -> list[dict[str, Any]]:
-        """Load persisted chat messages for the current user and selected document scope."""
+    # ---- Chat Threads & History ----
+
+    def list_threads(self, document_id: str | None = None) -> list[dict[str, Any]]:
+        """List chat threads for the user and selected document scope."""
         supabase = self._get_supabase()
         query = (
-            supabase.table("pdf_chat_messages")
-            .select("id, role, content, sources, document_id, created_at")
+            supabase.table("pdf_chat_threads")
+            .select("id, document_id, title, created_at, updated_at")
             .eq("user_id", self.user_id)
         )
         if document_id:
+            query = query.eq("document_id", document_id)
+        else:
+            query = query.is_("document_id", "null")
+        res = query.order("updated_at", desc=True).limit(50).execute()
+        return res.data or []
+
+    def create_thread(self, document_id: str | None = None, title: str = "New Chat") -> dict[str, Any]:
+        """Create a new chat thread."""
+        supabase = self._get_supabase()
+        res = (
+            supabase.table("pdf_chat_threads")
+            .insert(
+                {
+                    "user_id": self.user_id,
+                    "document_id": document_id,
+                    "title": title[:80],
+                }
+            )
+            .execute()
+        )
+        if not res.data:
+            raise RuntimeError("Failed to create chat thread.")
+        return res.data[0]
+
+    def delete_thread(self, thread_id: str) -> None:
+        """Delete a chat thread and its messages."""
+        supabase = self._get_supabase()
+        supabase.table("pdf_chat_threads").delete().eq("id", thread_id).eq("user_id", self.user_id).execute()
+
+    def get_chat_history(
+        self,
+        document_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Load persisted chat messages for a thread or document scope."""
+        supabase = self._get_supabase()
+        query = (
+            supabase.table("pdf_chat_messages")
+            .select("id, role, content, sources, document_id, thread_id, created_at")
+            .eq("user_id", self.user_id)
+        )
+        if thread_id:
+            query = query.eq("thread_id", thread_id)
+        elif document_id:
             query = query.eq("document_id", document_id)
         else:
             query = query.is_("document_id", "null")
@@ -183,29 +322,48 @@ class RagService:
         role: str,
         content: str,
         document_id: str | None = None,
+        thread_id: str | None = None,
         sources: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Persist a single chat message to Supabase."""
+        """Persist a single chat message to Supabase and bump thread timestamp/title."""
         supabase = self._get_supabase()
-        supabase.table("pdf_chat_messages").insert(
-            {
-                "user_id": self.user_id,
-                "document_id": document_id,
-                "role": role,
-                "content": content,
-                "sources": sources or [],
-            }
-        ).execute()
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "document_id": document_id,
+            "role": role,
+            "content": content,
+            "sources": sources or [],
+        }
+        if thread_id:
+            payload["thread_id"] = thread_id
+        supabase.table("pdf_chat_messages").insert(payload).execute()
 
-    def clear_chat_history(self, document_id: str | None = None) -> None:
-        """Delete persisted chat history for the current user and selected document scope."""
+        if thread_id and role == "user":
+            try:
+                snippet = " ".join(content.split())[:48]
+                supabase.table("pdf_chat_threads").update(
+                    {"title": snippet or "Chat"}
+                ).eq("id", thread_id).eq("user_id", self.user_id).eq("title", "New Chat").execute()
+            except Exception:
+                pass
+
+    def clear_chat_history(
+        self,
+        document_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> None:
+        """Delete persisted chat history for a thread or document scope."""
         supabase = self._get_supabase()
         query = supabase.table("pdf_chat_messages").delete().eq("user_id", self.user_id)
-        if document_id:
+        if thread_id:
+            query = query.eq("thread_id", thread_id)
+        elif document_id:
             query = query.eq("document_id", document_id)
         else:
             query = query.is_("document_id", "null")
         query.execute()
+
+    # ---- RAG Retrieval & Generation ----
 
     def _prepare_rag_context(
         self,
@@ -307,11 +465,12 @@ class RagService:
         self,
         question: str,
         document_id: str | None = None,
+        thread_id: str | None = None,
         history: list[dict[str, str]] | None = None,
         match_count: int = 8,
     ) -> Iterator[str]:
         """Stream RAG answer tokens as Server-Sent Events and persist the conversation."""
-        self.save_chat_message("user", question, document_id=document_id)
+        self.save_chat_message("user", question, document_id=document_id, thread_id=thread_id)
 
         client = self._get_genai()
         prompt, sources = self._prepare_rag_context(question, document_id, history, match_count)
@@ -323,7 +482,9 @@ class RagService:
                 "I couldn't find relevant information in your uploaded PDF(s) to answer that question. "
                 "Try rephrasing or uploading a document that covers this topic."
             )
-            self.save_chat_message("assistant", fallback, document_id=document_id, sources=[])
+            self.save_chat_message(
+                "assistant", fallback, document_id=document_id, thread_id=thread_id, sources=[]
+            )
             yield f"data: {json.dumps({'type': 'token', 'text': fallback})}\n\n"
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
             return
@@ -345,5 +506,7 @@ class RagService:
                 yield f"data: {json.dumps({'type': 'token', 'text': text})}\n\n"
 
         answer_text = "".join(full_text) or "No response generated."
-        self.save_chat_message("assistant", answer_text, document_id=document_id, sources=sources)
+        self.save_chat_message(
+            "assistant", answer_text, document_id=document_id, thread_id=thread_id, sources=sources
+        )
         yield f"data: {json.dumps({'type': 'done'})}\n\n"

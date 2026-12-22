@@ -6,26 +6,34 @@ import {
   ChevronDown,
   ChevronUp,
   Database,
+  Eye,
+  EyeOff,
   FileText,
   Loader2,
   LogOut,
+  MessageSquarePlus,
   Send,
   Sparkles,
   Trash2,
   Upload,
   User,
+  X,
 } from "lucide-react";
 import {
   clearChatHistory,
+  createThread,
+  deleteThread,
   fetchChatHistory,
+  fetchDocumentUrl,
   fetchDocuments,
-  fetchHealth,
+  fetchHealthWithRetry,
+  fetchThreads,
   removeDocument,
   streamChatMessage,
   uploadPdf,
 } from "../api";
 import { useAuth } from "../contexts/AuthContext";
-import type { ChatMessage, DocumentItem, HealthStatus } from "../types";
+import type { ChatMessage, ChatThread, DocumentItem, HealthStatus } from "../types";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -38,8 +46,13 @@ export function ChatWorkspace() {
   const accessToken = session?.access_token ?? "";
 
   const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [wakingUp, setWakingUp] = useState(false);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
+
+  const [threads, setThreads] = useState<ChatThread[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [input, setInput] = useState("");
@@ -48,6 +61,13 @@ export function ChatWorkspace() {
   const [dragOver, setDragOver] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
+
+  // Side-by-side PDF viewer state
+  const [viewerOpen, setViewerOpen] = useState(false);
+  const [viewerDocId, setViewerDocId] = useState<string | null>(null);
+  const [viewerUrl, setViewerUrl] = useState<string | null>(null);
+  const [viewerPage, setViewerPage] = useState<number>(1);
+  const [viewerError, setViewerError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -60,7 +80,7 @@ export function ChatWorkspace() {
 
   useEffect(() => {
     if (accessToken && health?.ready) {
-      void loadHistory(selectedDocId, accessToken);
+      void loadScopeThreadsAndHistory(selectedDocId, accessToken);
     }
   }, [selectedDocId, accessToken, health?.ready]);
 
@@ -70,13 +90,15 @@ export function ChatWorkspace() {
 
   async function loadInitialState(token: string) {
     try {
-      const h = await fetchHealth();
+      const h = await fetchHealthWithRetry(() => setWakingUp(true));
+      setWakingUp(false);
       setHealth(h);
       if (h.ready) {
         const docs = await fetchDocuments(token);
         setDocuments(docs);
       }
     } catch {
+      setWakingUp(false);
       setHealth({
         status: "offline",
         supabase_configured: false,
@@ -86,15 +108,95 @@ export function ChatWorkspace() {
     }
   }
 
-  async function loadHistory(docId: string | null, token: string) {
+  async function loadScopeThreadsAndHistory(docId: string | null, token: string) {
     setLoadingHistory(true);
     try {
-      const saved = await fetchChatHistory(docId, token);
+      let threadList = await fetchThreads(docId, token);
+      if (threadList.length === 0) {
+        const created = await createThread(docId, token, "New Chat");
+        threadList = [created];
+      }
+      setThreads(threadList);
+      const firstId = threadList[0].id;
+      setActiveThreadId(firstId);
+      const saved = await fetchChatHistory(docId, firstId, token);
       setMessages(saved);
     } catch {
-      // Keep UI usable even if history fetch fails
+      // Fallback to unthreaded history if threads table isn't migrated yet
+      try {
+        const saved = await fetchChatHistory(docId, null, token);
+        setMessages(saved);
+      } catch {
+        setMessages([]);
+      }
     } finally {
       setLoadingHistory(false);
+    }
+  }
+
+  async function handleSelectThread(threadId: string) {
+    if (!accessToken || threadId === activeThreadId) return;
+    setActiveThreadId(threadId);
+    setLoadingHistory(true);
+    try {
+      const saved = await fetchChatHistory(selectedDocId, threadId, accessToken);
+      setMessages(saved);
+    } catch {
+      setMessages([]);
+    } finally {
+      setLoadingHistory(false);
+    }
+  }
+
+  async function handleNewThread() {
+    if (!accessToken) return;
+    try {
+      const created = await createThread(selectedDocId, accessToken, "New Chat");
+      setThreads((prev) => [created, ...prev]);
+      setActiveThreadId(created.id);
+      setMessages([]);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : "Could not create chat thread.");
+    }
+  }
+
+  async function handleDeleteThread(threadId: string) {
+    if (!accessToken) return;
+    try {
+      await deleteThread(threadId, accessToken);
+      const remaining = threads.filter((t) => t.id !== threadId);
+      if (remaining.length === 0) {
+        const created = await createThread(selectedDocId, accessToken, "New Chat");
+        setThreads([created]);
+        setActiveThreadId(created.id);
+        setMessages([]);
+      } else {
+        setThreads(remaining);
+        if (activeThreadId === threadId) {
+          setActiveThreadId(remaining[0].id);
+          const saved = await fetchChatHistory(selectedDocId, remaining[0].id, accessToken);
+          setMessages(saved);
+        }
+      }
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : "Could not delete thread.");
+    }
+  }
+
+  async function openPdfAtPage(docId: string, page = 1) {
+    if (!accessToken) return;
+    setViewerOpen(true);
+    setViewerPage(page);
+    setViewerError(null);
+    if (viewerDocId === docId && viewerUrl) return;
+
+    setViewerDocId(docId);
+    setViewerUrl(null);
+    try {
+      const signedUrl = await fetchDocumentUrl(docId, accessToken);
+      setViewerUrl(signedUrl);
+    } catch (err) {
+      setViewerError(err instanceof Error ? err.message : "Could not load PDF preview.");
     }
   }
 
@@ -125,6 +227,11 @@ export function ChatWorkspace() {
       await removeDocument(docId, accessToken);
       setDocuments((prev) => prev.filter((d) => d.id !== docId));
       if (selectedDocId === docId) setSelectedDocId(null);
+      if (viewerDocId === docId) {
+        setViewerOpen(false);
+        setViewerUrl(null);
+        setViewerDocId(null);
+      }
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : "Delete failed.");
     }
@@ -134,7 +241,7 @@ export function ChatWorkspace() {
     if (!accessToken) return;
     setMessages([]);
     try {
-      await clearChatHistory(selectedDocId, accessToken);
+      await clearChatHistory(selectedDocId, activeThreadId, accessToken);
     } catch {
       // Non-fatal
     }
@@ -171,6 +278,7 @@ export function ChatWorkspace() {
       await streamChatMessage({
         question,
         documentId: selectedDocId,
+        threadId: activeThreadId,
         history: historyPayload,
         accessToken,
         onSources: (sources) => {
@@ -186,6 +294,15 @@ export function ChatWorkspace() {
           );
         },
       });
+      if (activeThreadId) {
+        setThreads((prev) =>
+          prev.map((t) =>
+            t.id === activeThreadId && t.title === "New Chat"
+              ? { ...t, title: question.slice(0, 48) }
+              : t
+          )
+        );
+      }
     } catch (err) {
       const errorText = err instanceof Error ? err.message : "Something went wrong.";
       setMessages((prev) =>
@@ -201,7 +318,7 @@ export function ChatWorkspace() {
   const activeDoc = documents.find((d) => d.id === selectedDocId) ?? null;
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${viewerOpen ? "with-viewer" : ""}`}>
       {/* Sidebar */}
       <aside className="sidebar">
         <div className="brand">
@@ -239,13 +356,13 @@ export function ChatWorkspace() {
           {uploading ? (
             <>
               <Loader2 className="spin" size={22} />
-              <span>Indexing PDF into Supabase…</span>
+              <span>Indexing PDF (OCR if scanned)…</span>
             </>
           ) : (
             <>
               <Upload size={22} />
               <span>Drop a PDF here or click to upload</span>
-              <small>Max 25 MB · Text-based PDFs</small>
+              <small>Max 25 MB · Text &amp; Scanned PDFs</small>
             </>
           )}
         </div>
@@ -326,22 +443,86 @@ export function ChatWorkspace() {
               Streaming answers grounded in your private documents, saved to Supabase.
             </p>
           </div>
-          {messages.length > 0 && (
-            <button className="secondary-btn" onClick={() => void handleClearChat()}>
-              Clear chat
+          <div className="header-actions">
+            {activeDoc && (
+              <button
+                className="secondary-btn"
+                onClick={() =>
+                  viewerOpen && viewerDocId === activeDoc.id
+                    ? setViewerOpen(false)
+                    : void openPdfAtPage(activeDoc.id, 1)
+                }
+              >
+                {viewerOpen && viewerDocId === activeDoc.id ? (
+                  <>
+                    <EyeOff size={14} />
+                    <span>Hide PDF</span>
+                  </>
+                ) : (
+                  <>
+                    <Eye size={14} />
+                    <span>View PDF</span>
+                  </>
+                )}
+              </button>
+            )}
+            <button className="secondary-btn" onClick={() => void handleNewThread()}>
+              <MessageSquarePlus size={14} />
+              <span>New chat</span>
             </button>
-          )}
+            {messages.length > 0 && (
+              <button className="secondary-btn" onClick={() => void handleClearChat()}>
+                Clear
+              </button>
+            )}
+          </div>
         </header>
 
-        {health && !health.ready && (
+        {/* Thread Bar */}
+        {threads.length > 0 && (
+          <div className="thread-bar">
+            {threads.map((t) => (
+              <div
+                key={t.id}
+                className={`thread-pill ${t.id === activeThreadId ? "active" : ""}`}
+                onClick={() => void handleSelectThread(t.id)}
+              >
+                <span title={t.title}>{t.title}</span>
+                {threads.length > 1 && (
+                  <button
+                    className="thread-close"
+                    title="Delete chat thread"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDeleteThread(t.id);
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {wakingUp && (
+          <div className="setup-banner waking">
+            <Loader2 className="spin" size={18} />
+            <div>
+              <strong>Waking up backend…</strong> Render’s free tier sleeps after inactivity and
+              takes ~20–40 seconds to boot on the first request. Hanging tight automatically!
+            </div>
+          </div>
+        )}
+
+        {!wakingUp && health && !health.ready && (
           <div className="setup-banner">
             <AlertTriangle size={18} />
             <div>
-              <strong>Backend configuration needed:</strong>{" "}
+              <strong>Backend offline or unconfigured:</strong>{" "}
               {!health.supabase_configured && "Missing SUPABASE_URL / SUPABASE_ANON_KEY. "}
               {!health.gemini_configured && "Missing GEMINI_API_KEY. "}
-              Copy <code>backend/.env.example</code> to <code>backend/.env</code>, run{" "}
-              <code>supabase/schema.sql</code> in your Supabase SQL Editor, and restart the backend.
+              Check your backend environment variables or refresh in a moment.
             </div>
           </div>
         )}
@@ -359,8 +540,8 @@ export function ChatWorkspace() {
               </div>
               <h3>Ask anything about your PDFs</h3>
               <p>
-                Upload a PDF in the sidebar, then ask questions to get streaming answers with
-                exact page citations. Your documents &amp; chat history are saved in Supabase.
+                Upload a text or scanned PDF in the sidebar, then ask questions to get streaming
+                answers with clickable page citations.
               </p>
               <div className="suggestions">
                 {[
@@ -420,9 +601,13 @@ export function ChatWorkspace() {
                                   <strong>
                                     [Source {idx + 1}] {src.filename}
                                   </strong>
-                                  <span>
+                                  <button
+                                    className="page-jump-btn"
+                                    title="Jump to this page in PDF viewer"
+                                    onClick={() => void openPdfAtPage(src.document_id, src.page_number)}
+                                  >
                                     Page {src.page_number} · {(src.similarity * 100).toFixed(0)}% match
-                                  </span>
+                                  </button>
                                 </div>
                                 <p>{src.excerpt}</p>
                               </div>
@@ -457,6 +642,33 @@ export function ChatWorkspace() {
           </button>
         </form>
       </main>
+
+      {/* Side-by-Side PDF Viewer */}
+      {viewerOpen && (
+        <aside className="pdf-viewer-pane">
+          <div className="viewer-header">
+            <span>PDF Preview · Page {viewerPage}</span>
+            <button className="icon-btn" onClick={() => setViewerOpen(false)} title="Close preview">
+              <X size={16} />
+            </button>
+          </div>
+          {viewerError ? (
+            <div className="viewer-empty">{viewerError}</div>
+          ) : !viewerUrl ? (
+            <div className="viewer-empty">
+              <Loader2 className="spin" size={22} />
+              <span>Loading PDF…</span>
+            </div>
+          ) : (
+            <iframe
+              key={`${viewerUrl}#page=${viewerPage}`}
+              src={`${viewerUrl}#page=${viewerPage}`}
+              title="PDF Preview"
+              className="pdf-iframe"
+            />
+          )}
+        </aside>
+      )}
     </div>
   );
 }

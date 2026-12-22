@@ -74,6 +74,9 @@ class TestApiEndpoints(unittest.TestCase):
         for method, path in [
             ("GET", "/api/me"),
             ("GET", "/api/documents"),
+            ("GET", "/api/documents/doc-1/url"),
+            ("GET", "/api/chat/threads"),
+            ("POST", "/api/chat/threads"),
             ("GET", "/api/chat/history"),
             ("DELETE", "/api/chat/history"),
             ("POST", "/api/chat"),
@@ -160,6 +163,30 @@ class TestApiEndpoints(unittest.TestCase):
         self.assertEqual(stream_res.status_code, 200)
         self.assertIn('"type": "token"', stream_res.text)
         self.assertIn('"type": "done"', stream_res.text)
+
+    @patch("app.main.RagService")
+    def test_threads_and_pdf_url_endpoints(self, mock_service_cls):
+        self._override_auth()
+        mock_service = mock_service_cls.return_value
+        mock_service.list_threads.return_value = [
+            {"id": "t1", "document_id": None, "title": "New Chat"}
+        ]
+        mock_service.create_thread.return_value = {
+            "id": "t2", "document_id": "doc-1", "title": "Q2 Summary"
+        }
+        mock_service.get_document_signed_url.return_value = "https://example.supabase.co/signed.pdf"
+
+        t_list = self.client.get("/api/chat/threads")
+        self.assertEqual(t_list.status_code, 200)
+        self.assertEqual(len(t_list.json()["threads"]), 1)
+
+        t_create = self.client.post("/api/chat/threads", json={"document_id": "doc-1", "title": "Q2 Summary"})
+        self.assertEqual(t_create.status_code, 200)
+        self.assertEqual(t_create.json()["thread"]["id"], "t2")
+
+        url_res = self.client.get("/api/documents/doc-1/url")
+        self.assertEqual(url_res.status_code, 200)
+        self.assertIn("signed.pdf", url_res.json()["url"])
 
 
 if __name__ == "__main__":
