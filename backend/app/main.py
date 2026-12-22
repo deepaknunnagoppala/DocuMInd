@@ -40,6 +40,16 @@ class ChatRequest(BaseModel):
     history: list[ChatMessage] = Field(default_factory=list)
 
 
+@app.get("/")
+def root():
+    return {
+        "service": "DocuMind Chat with PDF API",
+        "status": "running",
+        "health": "/api/health",
+        "docs": "/docs",
+    }
+
+
 @app.get("/api/health")
 def health_check():
     current = get_settings()

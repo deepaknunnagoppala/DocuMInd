@@ -56,6 +56,11 @@ class TestApiEndpoints(unittest.TestCase):
             access_token="fake-jwt-token",
         )
 
+    def test_root_endpoint_is_public(self):
+        res = self.client.get("/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["status"], "running")
+
     def test_health_endpoint_is_public(self):
         res = self.client.get("/api/health")
         self.assertEqual(res.status_code, 200)
